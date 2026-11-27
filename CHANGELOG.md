@@ -4,6 +4,35 @@ All notable changes to this project are documented here. The format follows a
 simple version-per-release list; this project is pre-1.0 and versioned by
 capability, not by compatibility guarantees.
 
+## 0.2.0
+
+**Breaking:** the `codex` tool now keeps every child run inside the parent
+session's sandbox scope.
+
+- `cwd` is no longer free-form: with a `workspace-write` parent it must resolve
+  (after `realpath`) inside the parent session's workspace root or one of its
+  additional writable roots. `read-only` and `danger-full-access` parents do not
+  restrict the directory. The physical path is used for validation and
+  execution.
+- The child sandbox is `min(configured sandbox, parent session mode)`; the
+  parent's `sandboxPolicy` service is required and a missing/invalid policy
+  fails the delegation before any child session or process exists.
+- `dangerouslyBypass` is only effective when the parent session is
+  `danger-full-access`; otherwise it is ignored with a warning.
+- Continuations revalidate the recorded `cwd`, reject a different parent session
+  or a different caller-supplied `cwd`, and keep the historical minimum sandbox
+  recorded for that child.
+- In `workspace-write`, the wrapper passes
+  `-c sandbox_workspace_write.writable_roots=[]` to override extra writable roots
+  from `~/.codex/config.toml`.
+- `config.args` rejects every entry starting with `-` at mount time, because
+  options are appended last and could override the validated cwd or sandbox.
+- `model` and `thinking` reject values starting with `-` or containing NUL/line
+  breaks at mount time, so they cannot be parsed as extra options or split the
+  wrapper argv.
+- `bin/codex-dev` accepts repeatable `--config key=value` and forwards each as
+  `-c key=value` for both a new thread and `exec resume`.
+
 ## 0.1.0
 
 First version.

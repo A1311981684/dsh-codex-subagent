@@ -69,7 +69,8 @@ DSH 插件页里的卡片、一次派活生成的只读子会话、以及同一�
 
 `bin/codex-dev` 是作者本机那套封装，插件只认它的契约：`--brief`、`--cwd`、`--log`、
 `--model`、`--thinking`、`--mode text|json`（插件总是传 `--mode json`）、`--session-id`、
-`--session-dir`、`--sandbox`、`--bypass`，最后原样追加 `config.args`；stdout 是回答
+`--session-dir`、`--sandbox`、`--bypass`、可重复的 `--config key=value`，最后原样追加
+`config.args`；stdout 是回答
 （JSON 模式下是事件流），退出码决定成功与否。想用自带封装，就把它复制到
 `~/.dsh/bin/codex-dev`，在那儿建软链（封装会先解析自己的软链，包里的规矩文件照样找得到），
 或者把 `command` 配成包里的 `bin/codex-dev`。
@@ -157,7 +158,7 @@ dsh plugin --profile web add file:/path/to/dsh-codex-subagent
 | 配置项 | 默认值 | 说明 |
 | --- | --- | --- |
 | `command` | `$HOME/.dsh/bin/codex-dev` | 要跑的封装。放别处就改这里。 |
-| `args` | `[]` | 追加在最后的额外参数。 |
+| `args` | `[]` | 追加在最后的额外位置参数。每一项都不能以 `-` 开头：选项追加在最后，否则可能覆盖校验后的 cwd 或沙箱。 |
 | `model` | — | 填了就传 `--model`；不填由 `config.toml` 决定。 |
 | `thinking` | — | 填了就传 `-c model_reasoning_effort=<档位>`（`codex exec` 与 `codex exec resume` 都接受）。 |
 | `projection` | `true` | 把每次派活投影成 DSH 子会话。`false` 只跑派活、照写日志。 |
@@ -167,20 +168,24 @@ dsh plugin --profile web add file:/path/to/dsh-codex-subagent
 | `sessionDir` | `$HOME/.dsh/codex-sessions` | Codex 状态根目录，作为 `--session-dir` 传入；运行用 `<sessionDir>/home` 当 `CODEX_HOME`。 |
 | `graceMs` | `5000` | 取消子进程时的 SIGTERM → SIGKILL 宽限期（毫秒）。 |
 | `maxOutputBytes` | `262144` | 保留的 stderr 尾部与原始 stdout 兜底在内存里的上限，超了留尾部。 |
-| `sandbox` | `workspace-write` | `read-only`、`workspace-write` 或 `danger-full-access`；新 thread 传 `-s`，续接传 `-c sandbox_mode=…`。 |
-| `dangerouslyBypass` | `false` | **危险开关。** 为 `true` 时追加 `--dangerously-bypass-approvals-and-sandbox`，Codex 不受任何限制地跑。除非进程本身已经被外部沙箱包住，否则别开。 |
+| `sandbox` | `workspace-write` | 子进程沙箱的**上限**：`read-only`、`workspace-write` 或 `danger-full-access`。实际模式取它与父会话模式的较小者；新 thread 传 `-s`，续接传 `-c sandbox_mode=…`。`workspace-write` 时封装还会传 `-c sandbox_workspace_write.writable_roots=[]`，阻止 `~/.codex/config.toml` 里的额外可写根把子进程范围放大。 |
+| `dangerouslyBypass` | `false` | **危险开关。** 只在父会话是 `danger-full-access` 时生效，否则忽略并 `warn`。生效时追加 `--dangerously-bypass-approvals-and-sandbox`，Codex 不受任何限制地跑。除非进程本身已经被外部沙箱包住，否则别开。 |
 
 配置在挂载时就检查，配错当场报错，不会拖到第一次派活。规则：`graceMs` 和
 `maxOutputBytes` 必须是正有限数，`command`、`logDir`、`sessionDir` 必须是非空字符串，
 `logMode` 只能是 `"summary"` 或 `"full"`，`sandbox` 只能取上面三种，`args` 必须是字符串
-数组，`projection`/`dangerouslyBypass` 必须是布尔，`labelPrefix` 必须是不含控制字符的字符串（可以为空）。
+数组且每一项都不能以 `-` 开头，`projection`/`dangerouslyBypass` 必须是布尔，`labelPrefix`
+必须是不含控制字符的字符串（可以为空）；`model`/`thinking` 不能以 `-` 开头，也不能含
+NUL 或换行。
 
 ## 工具
 
 插件只注册一个工具 `codex`：
 
 - `prompt`（必填）——完整、自足的任务说明；Codex 看不到父会话的上下文；
-- `cwd`（可选）——绝对工作目录，必须存在；不填用调用方会话的工作目录；
+- `cwd`（可选）——绝对工作目录，必须存在。父会话是 `workspace-write` 时，`realpath` 后必须
+  落在父会话工作目录或它的附加可写目录内；父会话是 `read-only` 或 `danger-full-access` 时不
+  限制目录。不填用父会话的工作目录。校验和执行都用 `realpath` 后的物理路径；
 - `label`（可选）——子会话在 DSH 子智能体列表里显示的名字；不填取 `prompt` 第一行非空文本
   并加上 `labelPrefix`，最多 60 字（前缀计入）。显式传 `label` 也加前缀，但不截断；
 - `session`（可选）——之前某次调用返回的子会话 id，用来接着干。
@@ -254,7 +259,9 @@ Codex**：
 - 某次运行没报 thread id 的会话不能续，插件会直接说清楚，不会静默当新任务跑。
 
 `codex exec resume` 不接受 `-C/--cd`，也不接受 `-s/--sandbox`，所以续接沿用 thread 创建时
-记录的工作目录；沙箱由封装用 `-c sandbox_mode=<mode>` 传。用 codex-cli 0.168.0 实测过：一条
+记录的工作目录；插件在续接前仍会用当前父会话范围重新校验这个 `cwd`，并拒绝解析到不同目录
+的调用方 `cwd`，沙箱由封装用
+`-c sandbox_mode=<mode>` 传。用 codex-cli 0.168.0 实测过：一条
 用 `-s read-only` 创建的 thread，续接时加 `-c sandbox_mode=workspace-write` 后仍然写得动文件，
 所以这个配置覆盖**确实**对续接生效。这是那一版的实测结论，不是文档保证。
 
@@ -275,6 +282,18 @@ Codex**：
 - **沙箱依赖 bubblewrap。** Codex 的 `workspace-write`/`read-only` 沙箱在 Linux 上依赖
   bubblewrap 和 user namespace；宿主不支持时是 Codex 自己的沙箱失败（插件不改变这一点）。
   `danger-full-access` 或 `dangerouslyBypass` 能绕开，代价是真隔离没有了。
+- **继承父会话沙箱。** 每次派活（包括续接）都会解析父会话的 `sandboxPolicy`，子沙箱取
+  `min(配置, 父模式)`。父 `workspace-write` 时，子 `cwd` 只能落在父工作目录或附加可写目录内；
+  `read-only` / `danger-full-access` 父会话不限制目录（只读仍然写不了）。拿不到策略服务或返回
+  非法 mode/root 时，在建子会话、起进程之前就失败。续接还会保留这条子会话历史上最严格的
+  沙箱，后来父会话放宽也不能把同一个子会话放大；续接也不能改 thread 记录的工作目录。
+  `config.args` 的每一项都不能以 `-` 开头：选项追加在最后，否则可以覆盖校验后的 cwd 或
+  夹取后的沙箱。
+- **残留写面。** 这不是完整的文件系统牢笼：`workspace-write` 仍允许 Codex 写 `/tmp` 和
+  `$TMPDIR`（Codex 自带的临时目录能力，与父会话的临时目录能力对齐，本次保留）。子进程继承
+  的环境变量不做过滤；bind mount、硬链接等已存在的路径别名也不在本插件的路径检查范围内。
+  插件自己的记账写入——日志、`sessionDir`/私有 `CODEX_HOME`、临时 brief——在父会话
+  `read-only` 时仍会发生；这些是插件进程的写入，不是子进程执行命令产生的写入。
 - **label 带后端前缀。** 新开的子会话 label 以 `labelPrefix`（默认 `codex · `）开头，这样在 DSH
   子智能体面板里能一眼把 Codex 的记录和 Pi（`pi · `）、Claude Code（`claude · `）的分开。续接沿用
   开号时的 label，已有记录不会被改写。
@@ -288,7 +307,17 @@ Codex**：
 
 - 凭据只放进子进程环境；复制进私有 `CODEX_HOME` 的 `~/.codex/auth.json` 权限是
   `600`，`~/.codex` 永远不会被写。
-- 默认沙箱是 `workspace-write`；`dangerouslyBypass` 要显式打开，文档里标了危险。
+- 子沙箱实际取 `min(配置 sandbox, 父会话模式)`。父 `workspace-write` 还会把子 `cwd` 限制在
+  它的可写根内；续接保留这条子会话历史上的最小值。这里限制的是**写权限与可写目录**：父
+  `read-only` 时子进程仍可读宿主机能读的内容。
+- `dangerouslyBypass` 要显式打开，且只在父会话是 `danger-full-access` 时生效，否则忽略并
+  `warn`。
+- `workspace-write` 时封装会传 `-c sandbox_workspace_write.writable_roots=[]`，覆盖
+  `~/.codex/config.toml` 里的额外可写根；`/tmp` 和 `$TMPDIR` 仍可写。
+- **信任边界。** `command`、`logDir`、`sessionDir`、`args`、`model`、`thinking` 是 profile
+  管理员配置（可信）；只有工具参数（`prompt`、`cwd`、`label`、`session`）来自模型（不可信）。
+  插件自己的日志、会话状态和临时 brief 由宿主进程写在子进程 sandbox 之外，属于插件记账，
+  不是子进程执行命令产生的写入。
 - 日志和派活记录里有任务文本和命令输出，`$HOME/.dsh/codex-logs` 请按敏感数据处理。
 - Codex 子进程会继承 DSH 宿主进程的环境，和在终端里直接跑 `codex` 一样。
 

@@ -82,7 +82,8 @@ logs one warning and still returns Codex's answer.
 `bin/codex-dev` is the wrapper this plugin was developed against, and its contract is the
 only thing the plugin knows: `--brief`, `--cwd`, `--log`, `--model`, `--thinking`,
 `--mode text|json` (the plugin always passes `--mode json`), `--session-id`,
-`--session-dir`, `--sandbox`, `--bypass`, plus `config.args` appended last; stdout is the
+`--session-dir`, `--sandbox`, `--bypass`, repeatable `--config key=value`, plus
+`config.args` appended last; stdout is the
 answer (the NDJSON event stream in JSON mode) and the exit code decides success. To use the
 bundled one, copy it to `~/.dsh/bin/codex-dev`, symlink it there (the wrapper resolves its
 own symlinks, so the bundled rules file is still found), or point the `command` config field
@@ -176,7 +177,7 @@ All fields are optional; the bundle patch passes none of them.
 | Field | Default | Description |
 | --- | --- | --- |
 | `command` | `$HOME/.dsh/bin/codex-dev` | The wrapper to execute. Set it when yours lives elsewhere. |
-| `args` | `[]` | Extra arguments appended after everything else. |
+| `args` | `[]` | Extra positional arguments appended after everything else. Every entry must not start with `-`: options are appended last and could override the validated cwd or sandbox. |
 | `model` | — | When set, passed as `--model`; otherwise the wrapper leaves it to `config.toml`. |
 | `thinking` | — | When set, passed as `-c model_reasoning_effort=<level>` (accepted by both `codex exec` and `codex exec resume`). |
 | `projection` | `true` | Project each run into a DSH child session. `false` only runs the delegation and writes the log. |
@@ -186,15 +187,16 @@ All fields are optional; the bundle patch passes none of them.
 | `sessionDir` | `$HOME/.dsh/codex-sessions` | The Codex state root, passed as `--session-dir`; the run uses `<sessionDir>/home` as `CODEX_HOME`. |
 | `graceMs` | `5000` | SIGTERM → SIGKILL grace for a cancelled child. |
 | `maxOutputBytes` | `262144` | In-memory cap for the retained stderr tail and the raw-stdout fallback; the tail is kept. |
-| `sandbox` | `workspace-write` | `read-only`, `workspace-write`, or `danger-full-access`; passed as `-s` for a new thread and `-c sandbox_mode=…` for a resumed one. |
-| `dangerouslyBypass` | `false` | **Dangerous.** When `true`, adds `--dangerously-bypass-approvals-and-sandbox`, so Codex runs unrestricted. Leave it off unless the process is already sandboxed externally. |
+| `sandbox` | `workspace-write` | Upper bound for the child's sandbox: `read-only`, `workspace-write`, or `danger-full-access`. The effective mode is the lower of this and the parent session's mode; it is passed as `-s` for a new thread and `-c sandbox_mode=…` for a resumed one. In `workspace-write` the wrapper also receives `-c sandbox_workspace_write.writable_roots=[]`, so extra writable roots in `~/.codex/config.toml` cannot widen the child. |
+| `dangerouslyBypass` | `false` | **Dangerous.** Only effective when the parent session is `danger-full-access`; otherwise it is ignored and a warning is logged. When effective, adds `--dangerously-bypass-approvals-and-sandbox`, so Codex runs unrestricted. Leave it off unless the process is already sandboxed externally. |
 
 Validation happens at mount time, so a bad value is a load error rather than a surprise on
 the first delegation: `graceMs` and `maxOutputBytes` must be positive finite numbers,
 `command`, `logDir`, and `sessionDir` must be non-empty strings, `logMode` must be
 `"summary"` or `"full"`, `sandbox` must be one of the three modes above, `args` must be an
-array of strings, `projection`/`dangerouslyBypass` must be booleans, and `labelPrefix` must be
-a string without control characters (an empty string is allowed).
+array of strings and no entry may start with `-`, `model`/`thinking` must not start with `-`
+or contain NUL/line breaks, `projection`/`dangerouslyBypass` must be booleans, and
+`labelPrefix` must be a string without control characters (an empty string is allowed).
 
 ## The tool
 
@@ -202,8 +204,11 @@ The plugin registers one tool, `codex`:
 
 - `prompt` (required) — the complete, self-contained task; Codex does not see the parent
   conversation;
-- `cwd` (optional) — absolute working directory that must exist; defaults to the calling
-  session's working directory;
+- `cwd` (optional) — absolute working directory that must exist. With a `workspace-write`
+  parent it must resolve (after `realpath`) to the parent session's workspace root or one of
+  its additional writable roots; with a `read-only` or `danger-full-access` parent it is not
+  range-limited. Omit it to use the parent session's workspace root. The physical path is
+  used for both validation and execution;
 - `label` (optional) — short label for the child session shown in DSH's subagent list;
   defaults to the first non-empty line of `prompt` prefixed with `labelPrefix`, at most 60
   characters including the prefix. An explicit `label` also gets the prefix, but is not
@@ -297,7 +302,9 @@ delegation:
 
 `codex exec resume` accepts neither `-C/--cd` nor `-s/--sandbox`, so a continuation keeps the
 working directory recorded with the thread, and the wrapper passes the sandbox as
-`-c sandbox_mode=<mode>`. Measured against codex-cli 0.168.0: a thread created with
+`-c sandbox_mode=<mode>`. The plugin still revalidates that recorded `cwd` against the current
+parent scope before the continuation starts, and rejects a caller-supplied `cwd` that resolves
+to a different directory. Measured against codex-cli 0.168.0: a thread created with
 `-s read-only` could still write when resumed with `-c sandbox_mode=workspace-write`, so that
 config override **does** take effect on a continuation. This is an empirical result for that
 version, not a documented guarantee.
@@ -325,6 +332,23 @@ version, not a documented guarantee.
   bubblewrap and user namespaces on Linux; on a host where those are unavailable, Codex's own
   sandboxing fails (the plugin does not change that). `danger-full-access` or
   `dangerouslyBypass` avoid it at the cost of real isolation.
+- **Parent sandbox inheritance.** Every delegation, including a continuation, resolves the
+  parent session's `sandboxPolicy` and clamps the child to `min(configured, parent)`. A
+  `workspace-write` parent only accepts a child `cwd` inside the parent workspace or its
+  additional writable roots; `read-only` and `danger-full-access` parents do not limit the
+  directory (read-only still cannot write). The policy service is required: if it is missing
+  or returns an invalid mode/root, the delegation fails before a child session or process is
+  created. A continuation also keeps the historical minimum sandbox recorded for that child,
+  so a later looser parent cannot widen it, and it cannot change the thread's recorded `cwd`.
+  `config.args` may not contain any entry starting with `-`, because options are appended last
+  and could otherwise override the validated cwd or clamped sandbox.
+- **Residual write surfaces.** The child sandbox is not a complete filesystem jail.
+  `workspace-write` still lets Codex write under `/tmp` and `$TMPDIR` (Codex's own temporary
+  directory capability, kept to match the parent's ability). Environment variables inherited
+  by the child are not filtered, and bind mounts, hard links, or other pre-existing aliases
+  are not detected by this plugin's path check. The plugin's own bookkeeping writes — logs,
+  `sessionDir`/private `CODEX_HOME`, and the temporary brief — still happen when the parent is
+  `read-only`; they are the plugin process's writes, not writes caused by the child's command.
 - **Labels carry a backend prefix.** A new child session's label starts with `labelPrefix`
   (default `codex · `), so Codex rows are easy to tell apart from Pi (`pi · `) and Claude Code
   (`claude · `) rows in DSH's subagent panel. A continuation keeps the label it was opened
@@ -340,8 +364,22 @@ dependencies, no install scripts, and no network code in the plugin itself.
 
 - Credentials are exported to the child only; the copy of `~/.codex/auth.json`
   in the private `CODEX_HOME` is mode `600`, and `~/.codex` is never written to.
-- The default sandbox is `workspace-write`; `dangerouslyBypass` is opt-in and
-  documented as dangerous.
+- The effective sandbox is the lower of the configured `sandbox` and the parent
+  session's mode. A `workspace-write` parent also limits the child `cwd` to its
+  writable roots, and a continuation keeps the historical minimum recorded for
+  that child. This bounds write permission and writable directories only: a
+  `read-only` parent still lets the child read anywhere the host can read.
+- `dangerouslyBypass` is opt-in and only takes effect when the parent session is
+  `danger-full-access`; otherwise it is ignored with a warning.
+- In `workspace-write`, the wrapper passes
+  `-c sandbox_workspace_write.writable_roots=[]`, replacing any additional
+  writable roots configured in `~/.codex/config.toml`. Codex still allows
+  writes under `/tmp` and `$TMPDIR`.
+- **Trust boundary.** `command`, `logDir`, `sessionDir`, `args`, `model`, and `thinking` are
+  trusted profile-administrator configuration; only the tool arguments (`prompt`, `cwd`,
+  `label`, `session`) come from the model and are untrusted. The plugin's own logs, session
+  state, and temporary brief are written by the host process outside the child sandbox; they
+  are plugin bookkeeping, not writes caused by the child executing a command.
 - Logs and the delegation record contain task text and command output; treat
   `$HOME/.dsh/codex-logs` as sensitive.
 - The Codex child inherits the DSH host environment, exactly as `codex` would

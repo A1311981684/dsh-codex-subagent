@@ -20,7 +20,7 @@
  */
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
-import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { chmod, mkdir, mkdtemp, readFile, realpath, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { after, before, test } from 'node:test';
@@ -29,7 +29,7 @@ const homeRoot = await mkdtemp(join(tmpdir(), 'dsh-codex-subagent-home-'));
 const previousHome = process.env.HOME;
 process.env.HOME = homeRoot;
 
-const { apply, inject, name } = await import('../lib/index.js');
+const { apply, clampSandbox, inject, name } = await import('../lib/index.js');
 
 /** The default command the plugin resolves from the redirected HOME. */
 const DEFAULT_COMMAND = join(homeRoot, '.dsh', 'bin', 'codex-dev');
@@ -149,10 +149,39 @@ class FakePersistence {
   }
 }
 
+/** The injected sandbox-policy service: a per-test parent policy. */
+class FakeSandboxPolicy {
+  constructor(options = {}) {
+    this.log = options.log ?? [];
+    this.resolveError = options.resolveError;
+    this.mode = options.mode;
+    this.workspaceRoot = options.workspaceRoot;
+    this.additionalWritableRoots = options.additionalWritableRoots;
+    this.policy = options.policy;
+    this.calls = [];
+  }
+
+  resolve({ session }) {
+    this.log.push('sandboxPolicy:resolve');
+    if (this.resolveError !== undefined) throw this.resolveError;
+    this.calls.push(session);
+    const base = {
+      mode: this.mode ?? 'workspace-write',
+      workspaceRoot: this.workspaceRoot ?? session.header?.cwd ?? root,
+      ...(this.additionalWritableRoots === undefined
+        ? {}
+        : { additionalWritableRoots: this.additionalWritableRoots }),
+      sessionId: session.id,
+    };
+    return this.policy === undefined ? base : { ...base, ...this.policy(session) };
+  }
+}
+
 /**
  * Mount the plugin on a fake context.
- * @param options - `config` overrides, `noSessions`/`noPersistence` to omit a
- *   service, and `sessionsOptions`/`persistenceOptions` for the fakes.
+ * @param options - `config` overrides, `noSessions`/`noPersistence`/
+ *   `noSandboxPolicy` to omit a service, and `sessionsOptions`/
+ *   `persistenceOptions`/`sandboxPolicy` for the fakes.
  */
 function mount(options = {}) {
   const log = [];
@@ -162,6 +191,9 @@ function mount(options = {}) {
   const persistence = options.noPersistence === true
     ? null
     : new FakePersistence({ log, ...(options.persistenceOptions ?? {}) });
+  const sandboxPolicy = options.noSandboxPolicy === true
+    ? null
+    : new FakeSandboxPolicy({ log, ...(options.sandboxPolicy ?? {}) });
   const warned = [];
   const registered = [];
   const disposers = [];
@@ -178,10 +210,11 @@ function mount(options = {}) {
     },
     ...(sessions === null ? {} : { sessions }),
     ...(persistence === null ? {} : { sessionPersistence: persistence }),
+    ...(sandboxPolicy === null ? {} : { sandboxPolicy }),
   };
   apply(ctx, { command: FAKE_CODEX, logDir: join(root, 'logs'), ...(options.config ?? {}) });
   assert.equal(registered.length, 1, 'apply must register exactly one tool');
-  return { definition: registered[0], ctx, sessions, persistence, warned, log, disposers };
+  return { definition: registered[0], ctx, sessions, persistence, sandboxPolicy, warned, log, disposers };
 }
 
 /** The parent session the fake agent drives. */
@@ -341,6 +374,8 @@ test('工具注册：名字、面向模型的描述、参数与输出声明', ()
   assert.deepEqual(definition.parameters.required, ['prompt']);
   assert.equal(definition.parameters.properties.prompt.type, 'string');
   assert.equal(definition.parameters.properties.cwd.type, 'string');
+  assert.match(definition.parameters.properties.cwd.description, /parent session's sandbox policy/);
+  assert.match(definition.parameters.properties.cwd.description, /writable roots/);
   assert.equal(definition.parameters.properties.label.type, 'string');
   assert.equal(definition.parameters.properties.session.type, 'string');
   assert.deepEqual(definition.output.schema.required, ['output', 'childSessionId', 'session', 'logPath', 'stopReason']);
@@ -707,7 +742,316 @@ test('cwd 校验：相对路径 / 不存在的目录都在建会话和 spawn 之
     () => runTool(mounted, parent, { prompt: 'x', cwd: join(root, 'nope') }),
     /child cwd is not accessible/,
   );
+  await assert.rejects(
+    () => runTool(mounted, parent, { prompt: 'x', cwd: `${root}\n` }),
+    /child cwd must not contain NUL or line breaks/,
+  );
   assert.deepEqual(mounted.sessions.prepared, []);
+});
+
+test('父 workspace-write：cwd 在父根外的兄弟目录被拒，不误判为父根内', async () => {
+  const base = join(root, 'scope-sibling');
+  const parentRoot = join(base, 'root');
+  const sibling = join(base, 'root-evil');
+  await mkdir(parentRoot, { recursive: true });
+  await mkdir(sibling, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: parentRoot } });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  await assert.rejects(
+    () => runTool(mounted, parent, {
+      prompt: briefWith('越界', fixturePath, recorded),
+      cwd: sibling,
+    }),
+    /outside the parent session's writable roots/,
+  );
+  assert.equal(existsSync(recorded), false, 'the wrapper must not start');
+  assert.deepEqual(mounted.sessions.prepared, [], 'no child session may be opened');
+  assert.equal(parent.events.some((event) => event.type === 'subagent/catalog'), false);
+});
+
+test('父 workspace-write：父根内（含空格）允许，--cwd 是 realpath 后的路径', async () => {
+  const parentRoot = join(root, 'parent with space');
+  const target = join(parentRoot, 'child dir');
+  await mkdir(target, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: parentRoot } });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  const value = await runTool(mounted, parent, {
+    prompt: briefWith('父根内', fixturePath, recorded),
+    cwd: target,
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--cwd') + 1], await realpath(target));
+});
+
+test('省略 cwd：用 sandboxPolicy.workspaceRoot，不依赖父 session 的 header.cwd', async () => {
+  const policyRoot = join(root, 'policy-only-root');
+  await mkdir(policyRoot, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: policyRoot } });
+  const parent = fakeParent({ delegationDepth: 2 });
+
+  const value = await runTool(mounted, parent, {
+    prompt: briefWith('用策略根', fixturePath, recorded),
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+  const physicalRoot = await realpath(policyRoot);
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--cwd') + 1], physicalRoot);
+  assert.equal(mounted.sessions.prepared[0].options.meta.cwd, physicalRoot);
+});
+
+test('父 workspace-write：cwd 经符号链接指向父根外时拒绝', async () => {
+  const parentRoot = join(root, 'symlink-parent');
+  const outside = join(root, 'symlink-outside');
+  await mkdir(parentRoot, { recursive: true });
+  await mkdir(outside, { recursive: true });
+  const link = join(parentRoot, 'escape');
+  await symlink(outside, link, 'dir');
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: parentRoot } });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  await assert.rejects(
+    () => runTool(mounted, parent, {
+      prompt: briefWith('符号链接越界', fixturePath, recorded),
+      cwd: link,
+    }),
+    /outside the parent session's writable roots/,
+  );
+  assert.equal(existsSync(recorded), false);
+  assert.deepEqual(mounted.sessions.prepared, []);
+  assert.equal(parent.events.some((event) => event.type === 'subagent/catalog'), false);
+});
+
+test('父 workspace-write：additionalWritableRoots 内的 cwd 允许', async () => {
+  const parentRoot = join(root, 'extra-parent');
+  const extra = join(root, 'extra-root');
+  await mkdir(parentRoot, { recursive: true });
+  await mkdir(extra, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({
+    sandboxPolicy: { workspaceRoot: parentRoot, additionalWritableRoots: [extra] },
+  });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  const value = await runTool(mounted, parent, {
+    prompt: briefWith('附加可写根', fixturePath, recorded),
+    cwd: extra,
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--cwd') + 1], await realpath(extra));
+});
+
+test('父 read-only：子沙箱夹到 read-only，危险 bypass 被忽略并 warn 一次', async () => {
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({
+    sandboxPolicy: { mode: 'read-only' },
+    config: { sandbox: 'workspace-write', dangerouslyBypass: true },
+  });
+
+  const value = await runTool(mounted, fakeParent(), {
+    prompt: briefWith('只读父', fixturePath, recorded),
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--sandbox') + 1], 'read-only');
+  assert.equal(record.argv.includes('--bypass'), false);
+  assert.equal(record.argv.includes('--config'), false);
+  assert.equal(mounted.warned.filter((line) => line.includes('dangerouslyBypass ignored')).length, 1);
+});
+
+test('父 workspace-write：配置 danger-full-access 被夹到 workspace-write 并清空额外可写根', async () => {
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({ config: { sandbox: 'danger-full-access' } });
+
+  const value = await runTool(mounted, fakeParent(), {
+    prompt: briefWith('夹取', fixturePath, recorded),
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--sandbox') + 1], 'workspace-write');
+  assert.equal(
+    record.argv[record.argv.indexOf('--config') + 1],
+    'sandbox_workspace_write.writable_roots=[]',
+  );
+  assert.equal(record.argv.includes('--bypass'), false);
+});
+
+test('父 danger-full-access：配置危险参数时保留 danger-full-access 与 bypass', async () => {
+  const fixturePath = await writeFixture({ records: successRecords() });
+  const recorded = recordPath();
+  const mounted = mount({
+    sandboxPolicy: { mode: 'danger-full-access' },
+    config: { sandbox: 'danger-full-access', dangerouslyBypass: true },
+  });
+
+  const value = await runTool(mounted, fakeParent(), {
+    prompt: briefWith('全权父', fixturePath, recorded),
+  });
+  const record = JSON.parse(await readFile(recorded, 'utf8'));
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(record.argv[record.argv.indexOf('--sandbox') + 1], 'danger-full-access');
+  assert.equal(record.argv.includes('--bypass'), true);
+  assert.equal(mounted.warned.filter((line) => line.includes('dangerouslyBypass ignored')).length, 0);
+});
+
+test('sandboxPolicy 缺失/抛错/mode 非法/workspaceRoot 非绝对：拒绝派活且不建会话/不 spawn', async () => {
+  const cases = [
+    ['missing', { noSandboxPolicy: true }, /sandboxPolicy service is unavailable/],
+    ['throws', { sandboxPolicy: { resolveError: new Error('policy backend down') } }, /could not resolve the parent session's sandbox policy: policy backend down/],
+    ['mode', { sandboxPolicy: { mode: 'write-everything' } }, /unknown mode: write-everything/],
+    ['root', { sandboxPolicy: { workspaceRoot: 'relative/root' } }, /not an absolute path: relative\/root/],
+  ];
+  for (const [label, mountOptions, pattern] of cases) {
+    const fixturePath = await writeFixture({ records: successRecords() });
+    const recorded = recordPath();
+    const mounted = mount(mountOptions);
+    const parent = fakeParent();
+
+    await assert.rejects(
+      () => runTool(mounted, parent, { prompt: briefWith(label, fixturePath, recorded) }),
+      pattern,
+    );
+    assert.equal(existsSync(recorded), false, `${label}: the wrapper must not start`);
+    assert.deepEqual(mounted.sessions.prepared, [], `${label}: no child session may be opened`);
+    assert.equal(
+      parent.events.some((event) => event.type === 'subagent/catalog'),
+      false,
+      `${label}: no catalog row`,
+    );
+  }
+});
+
+test('续接：不同父会话不能续接同一子会话', async () => {
+  const fixturePath = await writeFixture({ records: successRecords({ threadId: 'thread-owner' }) });
+  const mounted = mount();
+  const first = await runTool(mounted, fakeParent(), {
+    prompt: briefWith('开号', fixturePath, recordPath()),
+  });
+  const otherParent = fakeSession('parent-2', { cwd: root, delegationDepth: 2 }, [], 'parent');
+  const recorded = recordPath();
+
+  await assert.rejects(
+    () => runTool(mounted, otherParent, {
+      prompt: briefWith('换父续接', fixturePath, recorded),
+      session: first.session,
+    }),
+    /belongs to a different parent session/,
+  );
+  assert.equal(existsSync(recorded), false);
+  assert.equal(mounted.sessions.prepared.length, 1, 'no second child session');
+});
+
+test('续接：同一父会话的 sandbox 取历史最小值（workspace-write → read-only）', async () => {
+  let mode = 'workspace-write';
+  const firstFixture = await writeFixture({ records: successRecords({ text: '第一轮', threadId: 'thread-history' }) });
+  const secondFixture = await writeFixture({ records: successRecords({ text: '第二轮', threadId: 'thread-history' }) });
+  const firstRecord = recordPath();
+  const secondRecord = recordPath();
+  const mounted = mount({ sandboxPolicy: { policy: () => ({ mode }) } });
+  const parent = fakeParent();
+
+  const first = await runTool(mounted, parent, {
+    prompt: briefWith('第一轮', firstFixture, firstRecord),
+  });
+  const firstArgv = JSON.parse(await readFile(firstRecord, 'utf8')).argv;
+  assert.equal(firstArgv[firstArgv.indexOf('--sandbox') + 1], 'workspace-write');
+
+  mode = 'read-only';
+  await runTool(mounted, parent, {
+    prompt: briefWith('第二轮', secondFixture, secondRecord),
+    session: first.session,
+  });
+  const argv = JSON.parse(await readFile(secondRecord, 'utf8')).argv;
+  assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only');
+  assert.equal(argv.includes('--config'), false);
+});
+
+test('续接：不能换 cwd；不同目录被拒，相同目录可继续', async () => {
+  const parentRoot = join(root, 'resume-cwd-parent');
+  const other = join(parentRoot, 'other');
+  await mkdir(parentRoot, { recursive: true });
+  await mkdir(other, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords({ threadId: 'thread-cwd' }) });
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: parentRoot } });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  const first = await runTool(mounted, parent, {
+    prompt: briefWith('开号', fixturePath, recordPath()),
+  });
+  assert.equal(first.stopReason, 'completed');
+
+  const rejectedRecord = recordPath();
+  await assert.rejects(
+    () => runTool(mounted, parent, {
+      prompt: briefWith('换目录续接', fixturePath, rejectedRecord),
+      session: first.session,
+      cwd: other,
+    }),
+    /a continuation cannot change cwd/,
+  );
+  assert.equal(existsSync(rejectedRecord), false, 'the rejected continuation must not start');
+
+  const accepted = await runTool(mounted, parent, {
+    prompt: briefWith('同目录续接', fixturePath, recordPath()),
+    session: first.session,
+    cwd: parentRoot,
+  });
+  assert.equal(accepted.stopReason, 'completed');
+  assert.equal(accepted.session, first.session);
+  assert.equal(mounted.sessions.prepared.length, 1);
+});
+
+test('校验失败释放 registry claim：续接失败后同一会话还能继续', async () => {
+  const parentRoot = join(root, 'claim-parent');
+  const outside = join(root, 'claim-other');
+  await mkdir(parentRoot, { recursive: true });
+  await mkdir(outside, { recursive: true });
+  const fixturePath = await writeFixture({ records: successRecords({ threadId: 'thread-claim' }) });
+  const mounted = mount({ sandboxPolicy: { workspaceRoot: parentRoot } });
+  const parent = fakeParent({ cwd: parentRoot, delegationDepth: 2 });
+
+  const first = await runTool(mounted, parent, {
+    prompt: briefWith('第一轮', fixturePath, recordPath()),
+  });
+  assert.equal(first.stopReason, 'completed');
+
+  await assert.rejects(
+    () => runTool(mounted, parent, {
+      prompt: briefWith('越界续接', fixturePath, recordPath()),
+      session: first.session,
+      cwd: outside,
+    }),
+    /outside the parent session's writable roots/,
+  );
+  assert.equal(mounted.sessions.prepared.length, 1, 'the failed turn must not open a session');
+
+  const third = await runTool(mounted, parent, {
+    prompt: briefWith('第三轮', fixturePath, recordPath()),
+    session: first.session,
+  });
+  assert.equal(third.stopReason, 'completed');
+  assert.equal(third.session, first.session);
+  assert.equal(mounted.sessions.prepared.length, 1);
 });
 
 test('取消：运行中 abort → 未结算调用补 result、step 关闭、turn/end 是 aborted', async () => {
@@ -889,6 +1233,7 @@ test('默认值：command 指向 $HOME/.dsh/bin/codex-dev，logDir 与 sessionDi
     tools: { register(definition) { registered.push(definition); } },
     sessions: new FakeSessions({}),
     sessionPersistence: new FakePersistence({}),
+    sandboxPolicy: new FakeSandboxPolicy({}),
   };
   apply(ctx, {});
   assert.equal(registered.length, 1);
@@ -900,7 +1245,7 @@ test('默认值：command 指向 $HOME/.dsh/bin/codex-dev，logDir 与 sessionDi
   assert.match(value.diagnostic, new RegExp(DEFAULT_COMMAND.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')));
 });
 
-test('配置：model/thinking/sandbox/bypass/args 都进 argv，projection=false 时不动会话服务', async () => {
+test('配置：model/thinking/sandbox/args 进 argv；父不是 danger 时 bypass 被忽略并 warn', async () => {
   const fixturePath = await writeFixture({ records: successRecords() });
   const recorded = recordPath();
   const mounted = mount({
@@ -912,7 +1257,7 @@ test('配置：model/thinking/sandbox/bypass/args 都进 argv，projection=false
       thinking: 'high',
       sandbox: 'read-only',
       dangerouslyBypass: true,
-      args: ['--extra', '1'],
+      args: ['extra', '1'],
     },
   });
 
@@ -925,9 +1270,10 @@ test('配置：model/thinking/sandbox/bypass/args 都进 argv，projection=false
     '--sandbox', 'read-only',
     '--model', 'deepseek-flash',
     '--thinking', 'high',
-    '--bypass',
-    '--extra', '1',
+    'extra', '1',
   ]);
+  assert.equal(record.argv.includes('--bypass'), false);
+  assert.equal(mounted.warned.filter((line) => line.includes('dangerouslyBypass ignored')).length, 1);
   assert.equal(value.output, '改完了：lib/index.js');
   assert.equal(value.childSessionId, '');
   const rendered = mounted.definition.output.render({ prompt: '任务' }, value);
@@ -964,6 +1310,22 @@ test('配置校验：数值项必须正有限、command 非空、布尔项、san
     /dangerouslyBypass must be a boolean/,
   );
   assert.throws(() => mount({ config: { logDir, model: 1 } }), /model must be a string/);
+  assert.throws(
+    () => mount({ config: { logDir, model: '-x' } }),
+    /model must not start with "-"/,
+  );
+  assert.throws(
+    () => mount({ config: { logDir, thinking: 'a\nb' } }),
+    /thinking must not contain NUL or line breaks/,
+  );
+  assert.throws(
+    () => mount({ config: { logDir, model: 'a\u0000b' } }),
+    /model must not contain NUL or line breaks/,
+  );
+  assert.throws(
+    () => mount({ config: { logDir, thinking: '--dangerously-bypass-approvals-and-sandbox' } }),
+    /thinking must not start with "-"/,
+  );
   assert.throws(() => mount({ config: { logDir, labelPrefix: 1 } }), /labelPrefix must be a string/);
   assert.throws(
     () => mount({ config: { logDir, labelPrefix: 'codex\n· ' } }),
@@ -973,6 +1335,36 @@ test('配置校验：数值项必须正有限、command 非空、布尔项、san
     () => mount({ config: { logDir, labelPrefix: 'codex\u0007· ' } }),
     /labelPrefix must not contain control characters/,
   );
+});
+
+test('配置校验：args 不能包含以 "-" 开头的选项', () => {
+  const logDir = join(root, 'logs');
+  const options = [
+    ['-s', 'read-only'],
+    ['-C', '/tmp'],
+    ['--add-dir', '/tmp'],
+    ['-m', 'deepseek-flash'],
+    ['--sandbox', 'read-only'],
+    ['-c', 'sandbox_mode=read-only'],
+    ['--cwd=/tmp'],
+    ['--bypass'],
+    ['--config', 'sandbox_workspace_write.writable_roots=[/x]'],
+    ['-h'],
+  ];
+  for (const args of options) {
+    assert.throws(
+      () => mount({ config: { logDir, args } }),
+      (error) => error instanceof TypeError && /must not start with "-"/.test(error.message),
+      `args ${JSON.stringify(args)} must fail at mount time`,
+    );
+  }
+});
+
+test('clampSandbox：未知模式直接抛错，不 fail-open', () => {
+  assert.equal(clampSandbox('read-only', 'danger-full-access'), 'read-only');
+  assert.equal(clampSandbox('danger-full-access', 'workspace-write'), 'workspace-write');
+  assert.throws(() => clampSandbox('open', 'workspace-write'), /unknown sandbox mode: open/);
+  assert.throws(() => clampSandbox('workspace-write', 'open'), /unknown parent sandbox mode: open/);
 });
 
 test('labelPrefix 默认：descriptor 与父 catalog 的 label 都带 "codex · " 前缀', async () => {
