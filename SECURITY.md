@@ -52,6 +52,9 @@ Security fixes land on the latest minor line. At the time of writing that is
   `danger-full-access`; otherwise it is ignored and a warning is logged. When
   effective, it adds `--dangerously-bypass-approvals-and-sandbox` and is
   documented as dangerous.
+- Every child run, including a continuation, passes
+  `-c approval_policy="never"`, so an `approval_policy` in the user's
+  `~/.codex/config.toml` cannot make the child request escalation.
 - A continuation stores the sandbox actually used and never widens it: the
   effective mode is the historical minimum of the configured mode, the current
   parent mode, and the recorded mode. `cwd` is revalidated against the current

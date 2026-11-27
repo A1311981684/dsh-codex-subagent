@@ -19,6 +19,9 @@ session's sandbox scope.
   fails the delegation before any child session or process exists.
 - `dangerouslyBypass` is only effective when the parent session is
   `danger-full-access`; otherwise it is ignored with a warning.
+- Every child run, including a continuation, pins
+  `-c approval_policy="never"`, overriding a user config that would otherwise
+  let Codex request escalation.
 - Continuations revalidate the recorded `cwd`, reject a different parent session
   or a different caller-supplied `cwd`, and keep the historical minimum sandbox
   recorded for that child.

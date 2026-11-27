@@ -371,6 +371,9 @@ dependencies, no install scripts, and no network code in the plugin itself.
   `read-only` parent still lets the child read anywhere the host can read.
 - `dangerouslyBypass` is opt-in and only takes effect when the parent session is
   `danger-full-access`; otherwise it is ignored with a warning.
+- Every child run, including a continuation, is started with
+  `-c approval_policy="never"`, so an `approval_policy` in the user's
+  `~/.codex/config.toml` cannot make the child request escalation.
 - In `workspace-write`, the wrapper passes
   `-c sandbox_workspace_write.writable_roots=[]`, replacing any additional
   writable roots configured in `~/.codex/config.toml`. Codex still allows

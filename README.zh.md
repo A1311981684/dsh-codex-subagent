@@ -312,6 +312,8 @@ Codex**：
   `read-only` 时子进程仍可读宿主机能读的内容。
 - `dangerouslyBypass` 要显式打开，且只在父会话是 `danger-full-access` 时生效，否则忽略并
   `warn`。
+- 每次派活（包括续接）都固定传 `-c approval_policy="never"`，用户
+  `~/.codex/config.toml` 里的 `approval_policy` 不能让子进程申请提权。
 - `workspace-write` 时封装会传 `-c sandbox_workspace_write.writable_roots=[]`，覆盖
   `~/.codex/config.toml` 里的额外可写根；`/tmp` 和 `$TMPDIR` 仍可写。
 - **信任边界。** `command`、`logDir`、`sessionDir`、`args`、`model`、`thinking` 是 profile

@@ -872,7 +872,10 @@ test('父 read-only：子沙箱夹到 read-only，危险 bypass 被忽略并 war
   assert.equal(value.stopReason, 'completed');
   assert.equal(record.argv[record.argv.indexOf('--sandbox') + 1], 'read-only');
   assert.equal(record.argv.includes('--bypass'), false);
-  assert.equal(record.argv.includes('--config'), false);
+  const approvalIndex = record.argv.indexOf('approval_policy="never"');
+  assert.ok(approvalIndex > -1, 'read-only runs must still pin approval_policy=never');
+  assert.equal(record.argv[approvalIndex - 1], '--config');
+  assert.equal(record.argv.includes('sandbox_workspace_write.writable_roots=[]'), false);
   assert.equal(mounted.warned.filter((line) => line.includes('dangerouslyBypass ignored')).length, 1);
 });
 
@@ -892,6 +895,10 @@ test('父 workspace-write：配置 danger-full-access 被夹到 workspace-write 
     record.argv[record.argv.indexOf('--config') + 1],
     'sandbox_workspace_write.writable_roots=[]',
   );
+  const approvalIndex = record.argv.indexOf('approval_policy="never"');
+  const rootsIndex = record.argv.indexOf('sandbox_workspace_write.writable_roots=[]');
+  assert.ok(approvalIndex > rootsIndex, 'approval override must follow writable_roots override');
+  assert.equal(record.argv[approvalIndex - 1], '--config');
   assert.equal(record.argv.includes('--bypass'), false);
 });
 
@@ -911,6 +918,7 @@ test('父 danger-full-access：配置危险参数时保留 danger-full-access �
   assert.equal(value.stopReason, 'completed');
   assert.equal(record.argv[record.argv.indexOf('--sandbox') + 1], 'danger-full-access');
   assert.equal(record.argv.includes('--bypass'), true);
+  assert.equal(record.argv.includes('approval_policy="never"'), true);
   assert.equal(mounted.warned.filter((line) => line.includes('dangerouslyBypass ignored')).length, 0);
 });
 
@@ -975,6 +983,7 @@ test('续接：同一父会话的 sandbox 取历史最小值（workspace-write �
   });
   const firstArgv = JSON.parse(await readFile(firstRecord, 'utf8')).argv;
   assert.equal(firstArgv[firstArgv.indexOf('--sandbox') + 1], 'workspace-write');
+  assert.ok(firstArgv.includes('approval_policy="never"'), 'a new run must pin approval_policy=never');
 
   mode = 'read-only';
   await runTool(mounted, parent, {
@@ -983,7 +992,10 @@ test('续接：同一父会话的 sandbox 取历史最小值（workspace-write �
   });
   const argv = JSON.parse(await readFile(secondRecord, 'utf8')).argv;
   assert.equal(argv[argv.indexOf('--sandbox') + 1], 'read-only');
-  assert.equal(argv.includes('--config'), false);
+  const approvalIndex = argv.indexOf('approval_policy="never"');
+  assert.ok(approvalIndex > -1, 'a continuation must pin approval_policy=never');
+  assert.equal(argv[approvalIndex - 1], '--config');
+  assert.equal(argv.includes('sandbox_workspace_write.writable_roots=[]'), false);
 });
 
 test('续接：不能换 cwd；不同目录被拒，相同目录可继续', async () => {
@@ -1268,6 +1280,7 @@ test('配置：model/thinking/sandbox/args 进 argv；父不是 danger 时 bypas
 
   assert.deepEqual(record.argv.slice(record.argv.indexOf('--sandbox')), [
     '--sandbox', 'read-only',
+    '--config', 'approval_policy="never"',
     '--model', 'deepseek-flash',
     '--thinking', 'high',
     'extra', '1',
