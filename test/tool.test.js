@@ -180,7 +180,9 @@ class FakeSandboxPolicy {
 /**
  * Mount the plugin on a fake context.
  * @param options - `config` overrides, `noSessions`/`noPersistence`/
- *   `noSandboxPolicy` to omit a service, and `sessionsOptions`/
+ *   `noSandboxPolicy` to omit a service, `sandboxPolicyViaGet` to expose the
+ *   policy only through `ctx.get` (a direct property read throws like Cordis
+ *   does for a service that is not injected), and `sessionsOptions`/
  *   `persistenceOptions`/`sandboxPolicy` for the fakes.
  */
 function mount(options = {}) {
@@ -197,6 +199,11 @@ function mount(options = {}) {
   const warned = [];
   const registered = [];
   const disposers = [];
+  const services = {
+    ...(sessions === null ? {} : { sessions }),
+    ...(persistence === null ? {} : { sessionPersistence: persistence }),
+    ...(sandboxPolicy === null ? {} : { sandboxPolicy }),
+  };
   const ctx = {
     logger: { warn: (...parts) => warned.push(parts.join(' ')) },
     tools: {
@@ -208,10 +215,24 @@ function mount(options = {}) {
     effect(callback) {
       disposers.push(callback());
     },
+    get(key) {
+      return services[key];
+    },
     ...(sessions === null ? {} : { sessions }),
     ...(persistence === null ? {} : { sessionPersistence: persistence }),
-    ...(sandboxPolicy === null ? {} : { sandboxPolicy }),
   };
+  if (sandboxPolicy !== null) {
+    if (options.sandboxPolicyViaGet === true) {
+      Object.defineProperty(ctx, 'sandboxPolicy', {
+        configurable: true,
+        get() {
+          throw new Error('cannot get property "sandboxPolicy" without inject');
+        },
+      });
+    } else {
+      ctx.sandboxPolicy = sandboxPolicy;
+    }
+  }
   apply(ctx, { command: FAKE_CODEX, logDir: join(root, 'logs'), ...(options.config ?? {}) });
   assert.equal(registered.length, 1, 'apply must register exactly one tool');
   return { definition: registered[0], ctx, sessions, persistence, sandboxPolicy, warned, log, disposers };
@@ -947,6 +968,24 @@ test('sandboxPolicy 缺失/抛错/mode 非法/workspaceRoot 非绝对：拒绝�
       `${label}: no catalog row`,
     );
   }
+});
+
+test('sandboxPolicy 只通过 ctx.get 暴露：属性读取抛错也能读取父策略', async () => {
+  const fixturePath = await writeFixture({ records: successRecords({ text: 'via get' }) });
+  const recorded = recordPath();
+  const mounted = mount({
+    sandboxPolicyViaGet: true,
+    sandboxPolicy: { workspaceRoot: root },
+  });
+
+  assert.throws(() => mounted.ctx.sandboxPolicy, /without inject/);
+  const value = await runTool(mounted, fakeParent(), {
+    prompt: briefWith('via get', fixturePath, recorded),
+  });
+
+  assert.equal(value.stopReason, 'completed');
+  assert.equal(value.output, 'via get');
+  assert.equal(mounted.sandboxPolicy.calls.length, 1, 'parent policy must be resolved through ctx.get');
 });
 
 test('续接：不同父会话不能续接同一子会话', async () => {

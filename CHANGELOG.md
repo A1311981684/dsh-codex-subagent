@@ -4,6 +4,16 @@ All notable changes to this project are documented here. The format follows a
 simple version-per-release list; this project is pre-1.0 and versioned by
 capability, not by compatibility guarantees.
 
+## 0.2.1
+
+- Fix a Cordis service-injection regression that made 0.2.0 unusable in a real
+  DSH host. `serviceOf` now reads a service through `ctx.get(key)` first and
+  only falls back to a guarded `ctx[key]` property read. 0.2.0 touched
+  `sandboxPolicy` off the context before `ctx.get`, and Cordis throws when an
+  un-injected service property is read (`cannot get property "sandboxPolicy"
+  without inject`), so every delegation failed before it started. The `inject`
+  list is unchanged, and a missing `sandboxPolicy` still fails closed.
+
 ## 0.2.0
 
 **Breaking:** the `codex` tool now keeps every child run inside the parent
