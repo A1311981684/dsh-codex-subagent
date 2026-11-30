@@ -164,6 +164,53 @@ test('续接：argv 是 exec resume <id> --json --skip-git-repo-check -- <prompt
   assert.equal(argv[configIndex + 1], 'sandbox_mode=workspace-write');
 });
 
+test('--config：新会话把可重复的配置覆盖转发成 -c key=value', async () => {
+  const { status, stderr, argv } = await runWrapper([
+    '--mode', 'json',
+    '--config', 'sandbox_workspace_write.writable_roots=[]',
+    '--config', 'model_provider=deepseek',
+  ]);
+  assert.equal(status, 0, stderr);
+
+  const configs = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === '-c') configs.push(argv[index + 1]);
+  }
+  assert.deepEqual(configs, [
+    'sandbox_workspace_write.writable_roots=[]',
+    'model_provider=deepseek',
+  ]);
+  assert.ok(argv.indexOf('-c') > argv.indexOf('-s'));
+});
+
+test('--config：续接同时保留 -c sandbox_mode 和额外的 -c', async () => {
+  const { status, stderr, argv } = await runWrapper([
+    '--mode', 'json',
+    '--session-id', 'thread-abc',
+    '--session-dir', sessionsDir,
+    '--sandbox', 'read-only',
+    '--config', 'sandbox_workspace_write.writable_roots=[]',
+  ]);
+  assert.equal(status, 0, stderr);
+
+  const configs = [];
+  for (let index = 0; index < argv.length; index += 1) {
+    if (argv[index] === '-c') configs.push(argv[index + 1]);
+  }
+  assert.deepEqual(configs, [
+    'sandbox_mode=read-only',
+    'sandbox_workspace_write.writable_roots=[]',
+  ]);
+  assert.equal(argv.includes('-s'), false);
+  assert.equal(argv.includes('--cd'), false);
+});
+
+test('--config 缺值：退出码 2 并说明需要 key=value', async () => {
+  const { status, stderr } = await runWrapper(['--config']);
+  assert.equal(status, 2);
+  assert.match(stderr, /--config needs key=value/);
+});
+
 test('模型与思考等级：--model 传 -m，--thinking 传 -c model_reasoning_effort=，--bypass 追加绕过参数', async () => {
   const { status, stderr, argv } = await runWrapper([
     '--model', 'deepseek-flash',

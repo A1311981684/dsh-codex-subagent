@@ -1,6 +1,6 @@
 {
   "name": "dsh-codex-subagent",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Codex CLI (codex-dev) as a DSH subagent: one codex-dev child process per delegation, projected into an inspectable, durable DSH child session",
   "author": "Asta Zhao",
   "license": "MIT",

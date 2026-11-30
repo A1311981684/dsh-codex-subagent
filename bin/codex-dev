@@ -5,6 +5,7 @@
 #   codex-dev --brief <file|-> [--cwd dir] [--model model] [--thinking level]
 #             [--mode text|json] [--log file] [--session-id thread-id]
 #             [--session-dir dir] [--sandbox mode] [--bypass]
+#             [--config key=value]
 #
 # The fixed rules (rules/CODEX-DEV-RULES.md next to this script) are prepended
 # to the brief. Every run uses its own CODEX_HOME: the user's ~/.codex stays
@@ -72,6 +73,9 @@ Usage: codex-dev --brief <file|-> [options]
                      <dir>/home as CODEX_HOME (default $HOME/.dsh/codex-sessions)
   --sandbox <mode>   read-only, workspace-write (default), or danger-full-access
   --bypass           Pass --dangerously-bypass-approvals-and-sandbox
+  --config <key=value>
+                     Extra Codex config override, forwarded as -c key=value
+                     (repeatable)
   -h, --help         Show this text
 
 The fixed rules are prepended to the brief automatically. The brief is written
@@ -89,6 +93,7 @@ session_id=""
 session_dir=""
 sandbox="$DEFAULT_SANDBOX"
 bypass=0
+configs=()
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -102,6 +107,7 @@ while [ $# -gt 0 ]; do
     --session-dir) [ $# -ge 2 ] || die "--session-dir needs a directory"; session_dir=$2; shift 2 ;;
     --sandbox)  [ $# -ge 2 ] || die "--sandbox needs read-only, workspace-write or danger-full-access"; sandbox=$2; shift 2 ;;
     --bypass)   bypass=1; shift ;;
+    --config)   [ $# -ge 2 ] || die "--config needs key=value"; configs+=("$2"); shift 2 ;;
     -h|--help)  usage; exit 0 ;;
     *)          die "unknown argument: $1 (see --help)" ;;
   esac
@@ -209,6 +215,12 @@ extra=()
 [ -n "$model" ] && extra+=(-m "$model")
 [ -n "$thinking" ] && extra+=(-c "model_reasoning_effort=$thinking")
 [ "$bypass" = 1 ] && extra+=(--dangerously-bypass-approvals-and-sandbox)
+# Repeated --config values become `-c key=value` for both a fresh run and a
+# resume. The plugin uses this to pin `sandbox_workspace_write.writable_roots`
+# without relying on the user's config.toml.
+for config_value in ${configs[@]+"${configs[@]}"}; do
+  extra+=(-c "$config_value")
+done
 
 if [ -n "$session_id" ]; then
   # `codex exec resume` has no -s/--sandbox and no -C/--cd: the resumed thread
