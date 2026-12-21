@@ -4,6 +4,20 @@ All notable changes to this project are documented here. The format follows a
 simple version-per-release list; this project is pre-1.0 and versioned by
 capability, not by compatibility guarantees.
 
+## 0.2.2
+
+- Restore child-session projection on DSH 0.3.0. DSH 0.3 moved session
+  construction from `sessions.prepare(id, ...)` plus
+  `sessionPersistence.create` to `ctx.sessionData.create`,
+  `sessions.prepare(data, { mode: 'create' })`, `data.flush()`, then
+  `enter`/`announce`. The plugin now uses that path when the `sessionData`
+  service exists and keeps the legacy path for DSH 0.2.x.
+- `inject` is now `['tools', 'sessions']`. `sessionData` and the legacy
+  `sessionPersistence` service are read through `serviceOf`, so the plugin can
+  load and project on DSH 0.3 even without the legacy service.
+- Tests: 89 `node --test` cases, including new-path projection, resume, legacy
+  fallback, and cleanup after a failed publication.
+
 ## 0.2.1
 
 - Fix a Cordis service-injection regression that made 0.2.0 unusable in a real

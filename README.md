@@ -100,9 +100,11 @@ at the package's `bin/codex-dev`.
 
 ## Requirements
 
-- **Node.js** `^22.19.0 || >=24.0.0` and **DSH** `>= 0.2.2-rc.1`.
+- **Node.js** `^22.19.0 || >=24.0.0` and **DSH** `>= 0.2.2-rc.1` (tested with
+  DSH 0.3.0-rc.4; 0.3 uses the `sessionData` session-construction path and
+  0.2.x keeps the legacy path).
 - **Codex CLI** on `PATH` as `codex` (or via `CODEX_BIN`). Measured here against
-  codex-cli **0.168.0**; the JSON event format is Codex's own and may change between
+  codex-cli **0.177.4**; the JSON event format is Codex's own and may change between
   versions.
 - **A usable credential**, in one of three forms:
   - `DEEPSEEK_API_KEY` in the environment (wins over everything else);
@@ -425,12 +427,12 @@ nothing.
 cd dsh-codex-subagent
 node --check lib/index.js
 bash -n bin/codex-dev
-node --test test/            # 58 unit tests, all green, no network and no model call
+node --test test/            # 89 unit tests, all green, no network and no model call
 node test/real-codex.mjs     # opt-in: two real Codex runs (create + resume), small cost
 ```
 
 - `test/tool.test.js` mounts the plugin on a fake `ctx` (`tools.register`, `sessions`,
-  `sessionPersistence`, `logger`) and runs real child processes: `test/fake-codex-dev.mjs`
+  `sessionData`, `sessionPersistence`, `logger`) and runs real child processes: `test/fake-codex-dev.mjs`
   is copied into the scratch root as the configured `command` and reads its
   `FIXTURE`/`RECORD` directives from the brief, so every test controls the child's stdout,
   stderr, exit code, and timing while the plugin's argv, brief, and child-session events are
